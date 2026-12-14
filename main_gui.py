@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+import traceback
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -121,6 +122,31 @@ def _save_email_settings(settings: dict, config_path: Path = EMAIL_CONFIG_PATH) 
         json.dumps(settings, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+
+def _load_create_word_and_ppt():
+    """Ensure BASE_DIR is on sys.path and load create_word_and_ppt from src.part_d_report."""
+    if str(BASE_DIR) not in sys.path:
+        sys.path.insert(0, str(BASE_DIR))
+
+    try:
+        from src.part_d_report import create_word_and_ppt
+        return create_word_and_ppt
+    except ModuleNotFoundError:
+        report_file = BASE_DIR / "src" / "part_d_report.py"
+        if not report_file.exists():
+            raise ModuleNotFoundError(
+                f"No module named 'src.part_d_report' (expected file at: {report_file})"
+            )
+        spec = importlib.util.spec_from_file_location("src.part_d_report", str(report_file))
+        if spec is None or spec.loader is None:
+            raise ModuleNotFoundError(f"Could not load module spec from {report_file}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["src.part_d_report"] = module
+        spec.loader.exec_module(module)
+        if not hasattr(module, "create_word_and_ppt"):
+            raise ImportError(f"'create_word_and_ppt' not found in {report_file}")
+        return module.create_word_and_ppt
 
 
 class MissingDepsDialog:
@@ -270,6 +296,9 @@ def run_reconciliation_flow(
     on_step=None,
 ) -> dict:
     """Execute A -> B -> C sequentially and return a structured result dictionary."""
+    if str(BASE_DIR) not in sys.path:
+        sys.path.insert(0, str(BASE_DIR))
+
     from src.part_a_check_and_fx import check_excel_headers, fetch_daily_fx_rates
     from src.part_b_clean import clean_and_sort_data
     from src.part_c_compare import compare_two_tables
@@ -369,22 +398,38 @@ def run_reconciliation_flow(
 
 def run_report_flow(master_csv_path: str, on_step=None) -> dict:
     """Execute Part D to generate Word and PPT deliverables."""
-    from src.part_d_report_2 import create_word_and_ppt
+    if callable(on_step):
+        on_step(4, "active")
+
+    try:
+        create_word_and_ppt = _load_create_word_and_ppt()
+    except Exception as exc:
+        if callable(on_step):
+            on_step(4, "error")
+        return {
+            "ok": False,
+            "errorMessage": f"Failed to load report module (src.part_d_report): {exc}",
+        }
 
     output_dir = BASE_DIR / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
     word_path = str(output_dir / "Financial_Report_202611.docx")
     ppt_path = str(output_dir / "Management_Summary_202611.pptx")
 
-    if callable(on_step):
-        on_step(4, "active")
-
-    res_d = create_word_and_ppt(
-        master_csv_path=_resolve_project_path(master_csv_path),
-        summary_dict=None,
-        word_path=word_path,
-        ppt_path=ppt_path,
-    )
+    try:
+        res_d = create_word_and_ppt(
+            master_csv_path=_resolve_project_path(master_csv_path),
+            summary_dict=None,
+            word_path=word_path,
+            ppt_path=ppt_path,
+        )
+    except Exception as exc:
+        if callable(on_step):
+            on_step(4, "error")
+        return {
+            "ok": False,
+            "errorMessage": f"Report generation crashed: {exc}",
+        }
 
     if not res_d.get("isGenerated"):
         if callable(on_step):
@@ -1134,7 +1179,11 @@ class FinanceReconciliationApp:
             self.root.after(0, lambda: self.progress_bar.set_step_state(step_idx, state))
 
         def worker():
-            result = run_reconciliation_flow(file_a, file_b, on_step=step_cb)
+            try:
+                result = run_reconciliation_flow(file_a, file_b, on_step=step_cb)
+            except Exception as exc:
+                traceback.print_exc()
+                result = {"ok": False, "errorMessage": f"Reconciliation crashed: {exc}"}
             self.root.after(0, lambda: self._after_reconciliation(result))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1188,7 +1237,11 @@ class FinanceReconciliationApp:
             self.root.after(0, lambda: self.progress_bar.set_step_state(step_idx, state))
 
         def worker():
-            result = run_report_flow(self.master_csv_path, on_step=step_cb)
+            try:
+                result = run_report_flow(self.master_csv_path, on_step=step_cb)
+            except Exception as exc:
+                traceback.print_exc()
+                result = {"ok": False, "errorMessage": f"Report generation crashed: {exc}"}
             self.root.after(0, lambda: self._after_report(result))
 
         threading.Thread(target=worker, daemon=True).start()
