@@ -1,0 +1,8 @@
+{
+  "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+  "api_key": "",
+  "model": "gemini-3.8-flash",
+  "backup_model": "gemini-4-hydrogen",
+  "reasoning_effort": "low",
+  "timeout": 60
+}

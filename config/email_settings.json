@@ -1,0 +1,9 @@
+{
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "sender": "",
+  "username": "",
+  "password": "",
+  "to": [],
+  "cc": []
+}
