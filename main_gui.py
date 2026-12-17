@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -36,8 +37,8 @@ DEFAULT_EMAIL_SETTINGS = {
     "cc": [],
 }
 
-PLACEHOLDER_A = "Select or paste your System A file path (click Browse...)"
-PLACEHOLDER_B = "Select or paste your System B file path (click Browse...)"
+PLACEHOLDER_A = "Select or paste your System A folder path (click Browse...)"
+PLACEHOLDER_B = "Select or paste your System B folder path (click Browse...)"
 
 
 def find_missing_packages(packages=REQUIRED_PACKAGES) -> list[tuple[str, str]]:
@@ -124,6 +125,37 @@ def _save_email_settings(settings: dict, config_path: Path = EMAIL_CONFIG_PATH) 
     )
 
 
+def _extract_period_key(filename: str) -> str:
+    """Extract period key (e.g. 202609 / 2026-09) from filename for pairing A and B."""
+    stem = Path(filename).stem
+    m_sep = re.search(r"(?<!\d)(20\d{2})[-_](0[1-9]|1[0-2])(?!\d)", stem)
+    if m_sep:
+        return f"{m_sep.group(1)}{m_sep.group(2)}"
+    m_compact = re.search(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(?!\d)", stem)
+    if m_compact:
+        return f"{m_compact.group(1)}{m_compact.group(2)}"
+    cleaned = re.sub(r"^(?:erp|sys)[_\-\s]*[ab][_\-\s]*", "", stem, flags=re.IGNORECASE)
+    return cleaned.strip().lower() or stem.strip().lower()
+
+
+def _classify_error_type(raw_msg: str, default_type: str) -> str:
+    """Return a concise error type label without verbose details or tracebacks."""
+    msg = (raw_msg or "").lower()
+    if any(k in msg for k in ("invalid date", "calendar", "posting date")):
+        return "Date Format Error"
+    if any(k in msg for k in ("fx", "exchange rate", "exchange-rate", "currency", "frankfurter")):
+        return "FX Rate Error"
+    if any(k in msg for k in ("header", "column", "missing required", "unrecognized", "duplicate")):
+        return "Header Validation Error"
+    if any(k in msg for k in ("not a number", "required field", "clean", "sort", "standard", "numeric")):
+        return "Data Cleaning Error"
+    if any(k in msg for k in ("in use", "permission", "open in excel")):
+        return "File In Use Error"
+    if any(k in msg for k in ("report", "word", "ppt", "docx", "pptx", "reporting month", "reconciled")):
+        return "Report Generation Error"
+    return default_type
+
+
 def _load_create_word_and_ppt():
     """Ensure BASE_DIR is on sys.path and load create_word_and_ppt from src.part_d_report."""
     if str(BASE_DIR) not in sys.path:
@@ -147,6 +179,210 @@ def _load_create_word_and_ppt():
         if not hasattr(module, "create_word_and_ppt"):
             raise ImportError(f"'create_word_and_ppt' not found in {report_file}")
         return module.create_word_and_ppt
+
+
+def run_batch_reconciliation_flow(
+    folder_a_path: str,
+    folder_b_path: str,
+    on_step=None,
+    on_log=None,
+) -> dict:
+    """Scan two folders, pair files by filename/period, and run A -> B -> C -> D automatically."""
+    if str(BASE_DIR) not in sys.path:
+        sys.path.insert(0, str(BASE_DIR))
+
+    from src.part_a_check_and_fx import check_excel_headers, fetch_daily_fx_rates
+    from src.part_b_clean import clean_and_sort_data
+    from src.part_c_compare import compare_two_tables
+
+    def notify(step_idx: int, state: str):
+        if callable(on_step):
+            on_step(step_idx, state)
+
+    def log_line(line: str):
+        if callable(on_log):
+            on_log(line)
+
+    dir_a = Path(_resolve_project_path(folder_a_path))
+    dir_b = Path(_resolve_project_path(folder_b_path))
+
+    if not dir_a.is_dir() or not dir_b.is_dir():
+        return {"ok": False, "errorType": "Folder Selection Error"}
+
+    files_a = sorted(
+        [
+            p for p in dir_a.iterdir()
+            if p.is_file() and p.suffix.lower() in (".xlsx", ".xls") and not p.name.startswith("~$")
+        ]
+    )
+    files_b = sorted(
+        [
+            p for p in dir_b.iterdir()
+            if p.is_file() and p.suffix.lower() in (".xlsx", ".xls") and not p.name.startswith("~$")
+        ]
+    )
+
+    groups_a: dict[str, list[Path]] = {}
+    groups_b: dict[str, list[Path]] = {}
+    for p in files_a:
+        groups_a.setdefault(_extract_period_key(p.name), []).append(p)
+    for p in files_b:
+        groups_b.setdefault(_extract_period_key(p.name), []).append(p)
+
+    all_keys = sorted(set(groups_a.keys()) | set(groups_b.keys()))
+    if not all_keys:
+        return {"ok": False, "errorType": "Empty Folder Error"}
+
+    temp_dir = BASE_DIR / "temp"
+    output_dir = BASE_DIR / "output"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        create_word_and_ppt = _load_create_word_and_ppt()
+    except Exception:
+        create_word_and_ppt = None
+
+    has_diff_excel = False
+    success_count = 0
+    error_count = 0
+
+    for key in all_keys:
+        list_a = groups_a.get(key, [])
+        list_b = groups_b.get(key, [])
+
+        name_a = ", ".join(p.name for p in list_a) if list_a else "MISSING"
+        name_b = ", ".join(p.name for p in list_b) if list_b else "MISSING"
+
+        if len(list_a) > 1 or len(list_b) > 1:
+            error_count += 1
+            log_line(f"{name_a} - {name_b}：Duplicate File Error")
+            continue
+
+        pa = list_a[0] if list_a else None
+        pb = list_b[0] if list_b else None
+        if pa is None or pb is None:
+            error_count += 1
+            log_line(f"{name_a} - {name_b}：File Pairing Error")
+            continue
+
+        safe_key = re.sub(r"[^A-Za-z0-9._-]", "_", key)
+        fx_rel = f"temp/daily_fx_rates_{safe_key}.csv"
+        std_a_rel = f"temp/standardized_A_{safe_key}.csv"
+        std_b_rel = f"temp/standardized_B_{safe_key}.csv"
+        master_rel = f"temp/reconciled_master_{safe_key}.csv"
+        diff_rel = f"output/discrepancy_list_{safe_key}.xlsx"
+        word_abs = str(output_dir / f"Financial_Report_{safe_key}.docx")
+        ppt_abs = str(output_dir / f"Management_Summary_{safe_key}.pptx")
+
+        # Step 1 (Part A): Header validation & daily FX table
+        notify(1, "active")
+        res_a = check_excel_headers(str(pa), "SYS_A")
+        if not res_a.get("isValid"):
+            notify(1, "error")
+            error_count += 1
+            err_type = _classify_error_type(res_a.get("errorMessage", ""), "Header Validation Error")
+            log_line(f"{name_a} - {name_b}：{err_type}")
+            continue
+
+        res_b = check_excel_headers(str(pb), "SYS_B")
+        if not res_b.get("isValid"):
+            notify(1, "error")
+            error_count += 1
+            err_type = _classify_error_type(res_b.get("errorMessage", ""), "Header Validation Error")
+            log_line(f"{name_a} - {name_b}：{err_type}")
+            continue
+
+        res_fx = fetch_daily_fx_rates(str(pa), str(pb), str(BASE_DIR / fx_rel))
+        if not res_fx.get("isFxGenerated"):
+            notify(1, "error")
+            error_count += 1
+            err_type = _classify_error_type(res_fx.get("errorMessage", ""), "FX Rate Error")
+            log_line(f"{name_a} - {name_b}：{err_type}")
+            continue
+        notify(1, "done")
+
+        # Step 2 (Part B): Cleaning, USD conversion, and A-Z column sorting
+        notify(2, "active")
+        res_clean_a = clean_and_sort_data(str(pa), "SYS_A", fx_rel, std_a_rel)
+        if not res_clean_a.get("isSuccess"):
+            notify(2, "error")
+            error_count += 1
+            err_type = _classify_error_type(res_clean_a.get("errorMessage", ""), "Data Cleaning Error")
+            log_line(f"{name_a} - {name_b}：{err_type}")
+            continue
+
+        res_clean_b = clean_and_sort_data(str(pb), "SYS_B", fx_rel, std_b_rel)
+        if not res_clean_b.get("isSuccess"):
+            notify(2, "error")
+            error_count += 1
+            err_type = _classify_error_type(res_clean_b.get("errorMessage", ""), "Data Cleaning Error")
+            log_line(f"{name_a} - {name_b}：{err_type}")
+            continue
+        notify(2, "done")
+
+        # Step 3 (Part C): Reconciliation & automatic discrepancy email
+        notify(3, "active")
+        res_cmp = compare_two_tables(
+            std_a_path=std_a_rel,
+            std_b_path=std_b_rel,
+            master_csv_path=master_rel,
+            diff_excel_path=diff_rel,
+        )
+        if res_cmp.get("errorMessage"):
+            notify(3, "error")
+            error_count += 1
+            err_type = _classify_error_type(res_cmp.get("errorMessage", ""), "Reconciliation Error")
+            log_line(f"{name_a} - {name_b}：{err_type}")
+            continue
+
+        if not bool(res_cmp.get("isAllMatched")):
+            notify(3, "warning")
+            error_count += 1
+            if (BASE_DIR / diff_rel).exists():
+                has_diff_excel = True
+            log_line(f"{name_a} - {name_b}：Discrepancy Error")
+            continue
+        notify(3, "done")
+
+        # Step 4 (Part D): Auto-generate independent Word & PPT without prompting
+        notify(4, "active")
+        if create_word_and_ppt is None:
+            notify(4, "error")
+            error_count += 1
+            log_line(f"{name_a} - {name_b}：Report Generation Error")
+            continue
+
+        try:
+            res_d = create_word_and_ppt(
+                master_csv_path=_resolve_project_path(res_cmp.get("masterCsvPath") or master_rel),
+                summary_dict=None,
+                word_path=word_abs,
+                ppt_path=ppt_abs,
+            )
+        except Exception:
+            notify(4, "error")
+            error_count += 1
+            log_line(f"{name_a} - {name_b}：Report Generation Error")
+            continue
+
+        if not res_d.get("isGenerated"):
+            notify(4, "error")
+            error_count += 1
+            err_type = _classify_error_type(res_d.get("errorMessage", ""), "Report Generation Error")
+            log_line(f"{name_a} - {name_b}：{err_type}")
+            continue
+
+        notify(4, "done")
+        success_count += 1
+        log_line(f"{name_a} - {name_b}：Successful with no error detected. PPT & Word Report already generated in [output] folder. ")
+
+    return {
+        "ok": True,
+        "successCount": success_count,
+        "errorCount": error_count,
+        "hasDiffExcel": has_diff_excel,
+    }
 
 
 class MissingDepsDialog:
@@ -288,165 +524,6 @@ class MissingDepsDialog:
             f"Could not install missing packages automatically:\n\n{err_msg}",
             parent=self.win,
         )
-
-
-def run_reconciliation_flow(
-    file_a_path: str,
-    file_b_path: str,
-    on_step=None,
-) -> dict:
-    """Execute A -> B -> C sequentially and return a structured result dictionary."""
-    if str(BASE_DIR) not in sys.path:
-        sys.path.insert(0, str(BASE_DIR))
-
-    from src.part_a_check_and_fx import check_excel_headers, fetch_daily_fx_rates
-    from src.part_b_clean import clean_and_sort_data
-    from src.part_c_compare import compare_two_tables
-
-    temp_dir = BASE_DIR / "temp"
-    output_dir = BASE_DIR / "output"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    path_a = _resolve_project_path(file_a_path)
-    path_b = _resolve_project_path(file_b_path)
-
-    fx_csv = str(temp_dir / "daily_fx_rates.csv")
-    std_a_csv = str(temp_dir / "standardized_A.csv")
-    std_b_csv = str(temp_dir / "standardized_B.csv")
-    master_csv = str(temp_dir / "reconciled_master.csv")
-    diff_xlsx = str(output_dir / "discrepancy_list.xlsx")
-
-    def notify(step_idx: int, state: str):
-        if callable(on_step):
-            on_step(step_idx, state)
-
-    # Step 1 (Part A): Header validation & daily FX table
-    notify(1, "active")
-    res_a = check_excel_headers(path_a, "SYS_A")
-    if not res_a.get("isValid"):
-        notify(1, "error")
-        return {
-            "ok": False,
-            "errorMessage": res_a.get("errorMessage") or "System A header check failed.",
-        }
-
-    res_b = check_excel_headers(path_b, "SYS_B")
-    if not res_b.get("isValid"):
-        notify(1, "error")
-        return {
-            "ok": False,
-            "errorMessage": res_b.get("errorMessage") or "System B header check failed.",
-        }
-
-    res_fx = fetch_daily_fx_rates(path_a, path_b, fx_csv)
-    if not res_fx.get("isFxGenerated"):
-        notify(1, "error")
-        return {
-            "ok": False,
-            "errorMessage": res_fx.get("errorMessage") or "Daily FX rate generation failed.",
-        }
-    notify(1, "done")
-
-    # Step 2 (Part B): Cleaning, USD conversion, and A-Z column sorting
-    notify(2, "active")
-    res_clean_a = clean_and_sort_data(path_a, "SYS_A", fx_csv, std_a_csv)
-    if not res_clean_a.get("isSuccess"):
-        notify(2, "error")
-        return {
-            "ok": False,
-            "errorMessage": res_clean_a.get("errorMessage") or "System A data cleaning failed.",
-        }
-
-    res_clean_b = clean_and_sort_data(path_b, "SYS_B", fx_csv, std_b_csv)
-    if not res_clean_b.get("isSuccess"):
-        notify(2, "error")
-        return {
-            "ok": False,
-            "errorMessage": res_clean_b.get("errorMessage") or "System B data cleaning failed.",
-        }
-    notify(2, "done")
-
-    # Step 3 (Part C): Reconciliation & discrepancy output
-    notify(3, "active")
-    res_cmp = compare_two_tables(
-        std_a_path=std_a_csv,
-        std_b_path=std_b_csv,
-        master_csv_path=master_csv,
-        diff_excel_path=diff_xlsx,
-    )
-    if res_cmp.get("errorMessage"):
-        notify(3, "error")
-        return {
-            "ok": False,
-            "errorMessage": res_cmp["errorMessage"],
-        }
-
-    is_matched = bool(res_cmp.get("isAllMatched"))
-    notify(3, "done" if is_matched else "warning")
-
-    return {
-        "ok": True,
-        "isAllMatched": is_matched,
-        "totalCount": res_cmp.get("totalCount", 0),
-        "errorCount": res_cmp.get("errorCount", 0),
-        "masterCsvPath": res_cmp.get("masterCsvPath") or master_csv,
-        "diffExcelPath": res_cmp.get("diffExcelPath") or (diff_xlsx if Path(diff_xlsx).exists() else ""),
-        "message": res_cmp.get("message") or "",
-    }
-
-
-def run_report_flow(master_csv_path: str, on_step=None) -> dict:
-    """Execute Part D to generate Word and PPT deliverables."""
-    if callable(on_step):
-        on_step(4, "active")
-
-    try:
-        create_word_and_ppt = _load_create_word_and_ppt()
-    except Exception as exc:
-        if callable(on_step):
-            on_step(4, "error")
-        return {
-            "ok": False,
-            "errorMessage": f"Failed to load report module (src.part_d_report): {exc}",
-        }
-
-    output_dir = BASE_DIR / "output"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    word_path = str(output_dir / "Financial_Report_202611.docx")
-    ppt_path = str(output_dir / "Management_Summary_202611.pptx")
-
-    try:
-        res_d = create_word_and_ppt(
-            master_csv_path=_resolve_project_path(master_csv_path),
-            summary_dict=None,
-            word_path=word_path,
-            ppt_path=ppt_path,
-        )
-    except Exception as exc:
-        if callable(on_step):
-            on_step(4, "error")
-        return {
-            "ok": False,
-            "errorMessage": f"Report generation crashed: {exc}",
-        }
-
-    if not res_d.get("isGenerated"):
-        if callable(on_step):
-            on_step(4, "error")
-        return {
-            "ok": False,
-            "errorMessage": res_d.get("errorMessage") or "Report generation failed.",
-        }
-
-    if callable(on_step):
-        on_step(4, "done")
-
-    return {
-        "ok": True,
-        "wordPath": res_d.get("wordPath") or word_path,
-        "pptPath": res_d.get("pptPath") or ppt_path,
-    }
 
 
 class StepProgressBar(tk.Canvas):
@@ -820,18 +897,16 @@ class FinanceReconciliationApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Finance Reconciliation Studio")
-        self.root.geometry("840x450")
-        self.root.minsize(760, 410)
+        self.root.geometry("860x640")
+        self.root.minsize(780, 560)
         self.root.configure(bg=self.BG_APP)
 
         self.is_running = False
-        self.reconciled_done = False
-        self.master_csv_path = ""
-        self.diff_excel_path = ""
+        self.has_diff_excel = False
 
         self._configure_styles()
         self._build_ui()
-        self._sync_file_badges()
+        self._sync_folder_badges()
         self._refresh_buttons()
 
     def _configure_styles(self):
@@ -914,7 +989,7 @@ class FinanceReconciliationApp:
         ).pack(anchor="w")
         tk.Label(
             title_box,
-            text="ERP A to ERP B Automation",
+            text="Batch Folder Reconciliation & Reporting",
             bg=self.BG_HEADER,
             fg="#94A3B8",
             font=("Segoe UI", 9),
@@ -922,7 +997,7 @@ class FinanceReconciliationApp:
 
         version_pill = tk.Label(
             header_inner,
-            text="v1.0",
+            text="v1.1",
             bg="#243B53",
             fg="#CBD5E1",
             font=("Segoe UI", 9, "bold"),
@@ -933,16 +1008,16 @@ class FinanceReconciliationApp:
 
         # Main Content Area
         body = tk.Frame(self.root, bg=self.BG_APP)
-        body.pack(fill="both", expand=True, padx=24, pady=20)
+        body.pack(fill="both", expand=True, padx=24, pady=16)
 
-        # Section: Select Source Reports
+        # Section: Select Source Folders
         tk.Label(
             body,
-            text="Select Source Reports",
+            text="Select Source Folders",
             bg=self.BG_APP,
             fg=self.TEXT_DARK,
             font=("Segoe UI", 11, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(0, 6))
 
         files_card = tk.Frame(
             body,
@@ -950,20 +1025,20 @@ class FinanceReconciliationApp:
             highlightbackground=self.BORDER_SOFT,
             highlightthickness=1,
             padx=18,
-            pady=14,
+            pady=12,
         )
-        files_card.pack(fill="x", pady=(0, 18))
+        files_card.pack(fill="x", pady=(0, 12))
 
-        # Row A
+        # Folder A
         row_a = tk.Frame(files_card, bg=self.BG_CARD)
-        row_a.pack(fill="x", pady=(0, 10))
+        row_a.pack(fill="x", pady=(0, 8))
         tk.Label(
             row_a,
-            text="System A File (EUR)",
+            text="System A Folder (EUR)",
             bg=self.BG_CARD,
             fg=self.TEXT_DARK,
             font=("Segoe UI", 9, "bold"),
-            width=20,
+            width=22,
             anchor="w",
         ).pack(side="left")
 
@@ -982,14 +1057,14 @@ class FinanceReconciliationApp:
             row_a,
             text="Browse...",
             style="Browse.TButton",
-            command=self._browse_file_a,
+            command=self._browse_folder_a,
         )
         self.btn_browse_a.pack(side="right", padx=(8, 0))
 
         self.entry_a = PlaceholderEntry(
             row_a,
             placeholder=PLACEHOLDER_A,
-            on_change=self._on_file_input_changed,
+            on_change=self._on_folder_input_changed,
             bg="#F8FAFC",
             text_color=self.TEXT_DARK,
             relief="solid",
@@ -998,16 +1073,16 @@ class FinanceReconciliationApp:
         )
         self.entry_a.pack(side="left", fill="x", expand=True, ipady=4)
 
-        # Row B
+        # Folder B
         row_b = tk.Frame(files_card, bg=self.BG_CARD)
         row_b.pack(fill="x")
         tk.Label(
             row_b,
-            text="System B File (USD)",
+            text="System B Folder (USD)",
             bg=self.BG_CARD,
             fg=self.TEXT_DARK,
             font=("Segoe UI", 9, "bold"),
-            width=20,
+            width=22,
             anchor="w",
         ).pack(side="left")
 
@@ -1026,14 +1101,14 @@ class FinanceReconciliationApp:
             row_b,
             text="Browse...",
             style="Browse.TButton",
-            command=self._browse_file_b,
+            command=self._browse_folder_b,
         )
         self.btn_browse_b.pack(side="right", padx=(8, 0))
 
         self.entry_b = PlaceholderEntry(
             row_b,
             placeholder=PLACEHOLDER_B,
-            on_change=self._on_file_input_changed,
+            on_change=self._on_folder_input_changed,
             bg="#F8FAFC",
             text_color=self.TEXT_DARK,
             relief="solid",
@@ -1042,14 +1117,14 @@ class FinanceReconciliationApp:
         )
         self.entry_b.pack(side="left", fill="x", expand=True, ipady=4)
 
-        # Section: Run Reconciliation & Reports
+        # Section: Run Batch Reconciliation
         tk.Label(
             body,
-            text="Run Reconciliation & Reports",
+            text="Run Batch Reconciliation & Auto Reports",
             bg=self.BG_APP,
             fg=self.TEXT_DARK,
             font=("Segoe UI", 11, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(0, 6))
 
         actions_card = tk.Frame(
             body,
@@ -1057,36 +1132,28 @@ class FinanceReconciliationApp:
             highlightbackground=self.BORDER_SOFT,
             highlightthickness=1,
             padx=18,
-            pady=16,
+            pady=12,
         )
-        actions_card.pack(fill="x")
+        actions_card.pack(fill="x", pady=(0, 12))
 
         btn_row = tk.Frame(actions_card, bg=self.BG_CARD)
-        btn_row.pack(fill="x", pady=(0, 12))
+        btn_row.pack(fill="x", pady=(0, 8))
 
         self.btn_run = ttk.Button(
             btn_row,
-            text="↻  Run Reconciliation",
+            text="↻  Run Batch Reconciliation",
             style="Primary.TButton",
-            command=self._on_run_reconciliation,
+            command=self._on_run_batch,
         )
         self.btn_run.pack(side="left", padx=(0, 10))
 
-        self.btn_open_diff = ttk.Button(
+        self.btn_open_output = ttk.Button(
             btn_row,
-            text="Open Discrepancy List",
+            text="Open Output Folder",
             style="Action.TButton",
-            command=self._on_open_discrepancy,
+            command=self._on_open_output,
         )
-        self.btn_open_diff.pack(side="left", padx=(0, 10))
-
-        self.btn_generate_report = ttk.Button(
-            btn_row,
-            text="Generate Word & PPT",
-            style="Action.TButton",
-            command=self._on_generate_report,
-        )
-        self.btn_generate_report.pack(side="left", padx=(0, 10))
+        self.btn_open_output.pack(side="left", padx=(0, 10))
 
         self.btn_reset = ttk.Button(
             btn_row,
@@ -1107,19 +1174,67 @@ class FinanceReconciliationApp:
         self.progress_bar = StepProgressBar(actions_card, bg=self.BG_CARD)
         self.progress_bar.pack(fill="x")
 
+        # Section: Results Window at the bottom
+        tk.Label(
+            body,
+            text="Results",
+            bg=self.BG_APP,
+            fg=self.TEXT_DARK,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        results_card = tk.Frame(
+            body,
+            bg=self.BG_CARD,
+            highlightbackground=self.BORDER_SOFT,
+            highlightthickness=1,
+            padx=12,
+            pady=10,
+        )
+        results_card.pack(fill="both", expand=True)
+
+        scroll = ttk.Scrollbar(results_card, orient="vertical")
+        scroll.pack(side="right", fill="y")
+
+        self.result_text = tk.Text(
+            results_card,
+            height=8,
+            bg="#F8FAFC",
+            fg=self.TEXT_DARK,
+            font=("Consolas", 10),
+            relief="flat",
+            wrap="word",
+            yscrollcommand=scroll.set,
+            state="disabled",
+        )
+        self.result_text.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=self.result_text.yview)
+
+    def _append_result(self, line: str):
+        self.result_text.configure(state="normal")
+        self.result_text.insert("end", line + "\n")
+        self.result_text.see("end")
+        self.result_text.configure(state="disabled")
+
+    def _clear_results(self):
+        self.result_text.configure(state="normal")
+        self.result_text.delete("1.0", "end")
+        self.result_text.configure(state="disabled")
+
     def _on_open_email_settings(self):
         EmailSettingsDialog(self.root, EMAIL_CONFIG_PATH)
 
-    def _on_file_input_changed(self):
-        self.reconciled_done = False
-        self.diff_excel_path = ""
+    def _on_folder_input_changed(self):
+        self.has_diff_excel = False
         self.progress_bar.reset_steps()
-        self._sync_file_badges()
+        self._sync_folder_badges()
         self._refresh_buttons()
 
-    def _sync_file_badges(self):
-        a_ok = bool(self.entry_a.get_real_value())
-        b_ok = bool(self.entry_b.get_real_value())
+    def _sync_folder_badges(self):
+        val_a = self.entry_a.get_real_value()
+        val_b = self.entry_b.get_real_value()
+        a_ok = bool(val_a) and Path(_resolve_project_path(val_a)).is_dir()
+        b_ok = bool(val_b) and Path(_resolve_project_path(val_b)).is_dir()
 
         if a_ok:
             self.badge_a.configure(text="✓ Selected", bg="#DCFCE7", fg="#15803D")
@@ -1133,145 +1248,85 @@ class FinanceReconciliationApp:
 
     def _refresh_buttons(self):
         has_both = bool(self.entry_a.get_real_value()) and bool(self.entry_b.get_real_value())
-        diff_exists = bool(self.diff_excel_path) and Path(self.diff_excel_path).exists()
+        state_idle = "disabled" if self.is_running else "normal"
 
-        self.btn_browse_a.configure(state="disabled" if self.is_running else "normal")
-        self.btn_browse_b.configure(state="disabled" if self.is_running else "normal")
-        self.btn_reset.configure(state="disabled" if self.is_running else "normal")
-        self.btn_email_settings.configure(state="disabled" if self.is_running else "normal")
+        self.btn_browse_a.configure(state=state_idle)
+        self.btn_browse_b.configure(state=state_idle)
+        self.btn_reset.configure(state=state_idle)
+        self.btn_email_settings.configure(state=state_idle)
+        self.btn_open_output.configure(state=state_idle)
         self.btn_run.configure(state="normal" if (not self.is_running and has_both) else "disabled")
-        self.btn_open_diff.configure(state="normal" if (not self.is_running and diff_exists) else "disabled")
-        self.btn_generate_report.configure(
-            state="normal" if (not self.is_running and self.reconciled_done) else "disabled"
-        )
 
-    def _browse_file_a(self):
-        selected = filedialog.askopenfilename(
-            title="Select System A File",
-            initialdir=str(BASE_DIR / "data" / "raw"),
-            filetypes=[("Excel Files", "*.xlsx *.xls"), ("All Files", "*.*")],
+    def _browse_folder_a(self):
+        selected = filedialog.askdirectory(
+            title="Select System A Folder",
+            initialdir=str(BASE_DIR / "data"),
         )
         if selected:
             self.entry_a.set_real_value(selected)
 
-    def _browse_file_b(self):
-        selected = filedialog.askopenfilename(
-            title="Select System B File",
-            initialdir=str(BASE_DIR / "data" / "raw"),
-            filetypes=[("Excel Files", "*.xlsx *.xls"), ("All Files", "*.*")],
+    def _browse_folder_b(self):
+        selected = filedialog.askdirectory(
+            title="Select System B Folder",
+            initialdir=str(BASE_DIR / "data"),
         )
         if selected:
             self.entry_b.set_real_value(selected)
 
-    def _on_run_reconciliation(self):
-        file_a = self.entry_a.get_real_value()
-        file_b = self.entry_b.get_real_value()
-        if not file_a or not file_b:
+    def _on_open_output(self):
+        output_dir = BASE_DIR / "output"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _open_file_or_folder(str(output_dir))
+
+    def _on_run_batch(self):
+        folder_a = self.entry_a.get_real_value()
+        folder_b = self.entry_b.get_real_value()
+        if not folder_a or not folder_b:
             return
 
         self.is_running = True
-        self.reconciled_done = False
-        self.diff_excel_path = ""
+        self.has_diff_excel = False
         self.progress_bar.reset_steps()
+        self._clear_results()
         self._refresh_buttons()
 
         def step_cb(step_idx: int, state: str):
             self.root.after(0, lambda: self.progress_bar.set_step_state(step_idx, state))
 
-        def worker():
-            try:
-                result = run_reconciliation_flow(file_a, file_b, on_step=step_cb)
-            except Exception as exc:
-                traceback.print_exc()
-                result = {"ok": False, "errorMessage": f"Reconciliation crashed: {exc}"}
-            self.root.after(0, lambda: self._after_reconciliation(result))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _after_reconciliation(self, result: dict):
-        self.is_running = False
-
-        if not result.get("ok"):
-            self._refresh_buttons()
-            messagebox.showerror(
-                "Reconciliation Error",
-                result.get("errorMessage") or "An error occurred during reconciliation.",
-            )
-            return
-
-        self.master_csv_path = result.get("masterCsvPath") or ""
-        self.diff_excel_path = result.get("diffExcelPath") or ""
-        self.reconciled_done = True
-        self._refresh_buttons()
-
-        if result.get("isAllMatched"):
-            messagebox.showinfo(
-                "Reconciliation Complete",
-                result.get("message")
-                or f"All {result.get('totalCount', 0)} records matched. Ready to generate Word & PPT.",
-            )
-        else:
-            err_cnt = result.get("errorCount", 0)
-            messagebox.showwarning(
-                "Discrepancies Found",
-                result.get("message")
-                or f"{err_cnt} discrepancy item(s) found.\n"
-                "You can open the discrepancy list to review or click 'Generate Word & PPT' to proceed.",
-            )
-
-    def _on_open_discrepancy(self):
-        if not self.diff_excel_path or not _open_file_or_folder(self.diff_excel_path):
-            messagebox.showwarning(
-                "File Not Found",
-                "Discrepancy list file could not be found.",
-            )
-
-    def _on_generate_report(self):
-        if not self.master_csv_path:
-            return
-
-        self.is_running = True
-        self._refresh_buttons()
-
-        def step_cb(step_idx: int, state: str):
-            self.root.after(0, lambda: self.progress_bar.set_step_state(step_idx, state))
+        def log_cb(line: str):
+            self.root.after(0, lambda l=line: self._append_result(l))
 
         def worker():
             try:
-                result = run_report_flow(self.master_csv_path, on_step=step_cb)
-            except Exception as exc:
+                result = run_batch_reconciliation_flow(
+                    folder_a,
+                    folder_b,
+                    on_step=step_cb,
+                    on_log=log_cb,
+                )
+            except Exception:
                 traceback.print_exc()
-                result = {"ok": False, "errorMessage": f"Report generation crashed: {exc}"}
-            self.root.after(0, lambda: self._after_report(result))
+                result = {"ok": False, "errorType": "Batch Execution Error"}
+            self.root.after(0, lambda: self._after_batch(result))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _after_report(self, result: dict):
+    def _after_batch(self, result: dict):
         self.is_running = False
+        self.has_diff_excel = bool(result.get("hasDiffExcel"))
         self._refresh_buttons()
 
         if not result.get("ok"):
-            messagebox.showerror(
-                "Report Generation Error",
-                result.get("errorMessage") or "Failed to generate Word and PPT reports.",
-            )
-            return
-
-        messagebox.showinfo(
-            "Reports Generated",
-            f"Reports saved successfully:\n\n"
-            f"Word: {result.get('wordPath', '')}\n"
-            f"PPT:  {result.get('pptPath', '')}",
-        )
+            err_type = result.get("errorType") or "Batch Execution Error"
+            self._append_result(f"{self.entry_a.get_real_value()} - {self.entry_b.get_real_value()}：{err_type}")
 
     def _on_reset(self):
-        self.reconciled_done = False
-        self.master_csv_path = ""
-        self.diff_excel_path = ""
+        self.has_diff_excel = False
         self.entry_a.show_placeholder()
         self.entry_b.show_placeholder()
         self.progress_bar.reset_steps()
-        self._sync_file_badges()
+        self._clear_results()
+        self._sync_folder_badges()
         self._refresh_buttons()
 
 
